@@ -1,0 +1,96 @@
+{
+  "enabled": true,
+  "huntEveryHours": 6,
+  "runtimeMode": "full-access",
+  "maxFindingsPerHunter": 3,
+  "models": {
+    "terra": {
+      "instanceId": "codex",
+      "model": "gpt-6.1-terra",
+      "label": "GPT-6.1 Terra",
+      "options": {
+        "reasoningEffort": "high"
+      }
+    },
+    "hydrogen": {
+      "instanceId": "antigravity",
+      "model": "gemini-4-hydrogen",
+      "label": "Gemini 4 Hydrogen",
+      "options": {
+        "thought_level": "high"
+      }
+    },
+    "flash": {
+      "instanceId": "opencode",
+      "model": "deepseek/deepseek-flash",
+      "label": "DeepSeek V4.1 Flash 1017",
+      "options": {
+        "variant": "high"
+      }
+    }
+  },
+  "hunters": [
+    {
+      "name": "terra",
+      "model": "terra"
+    },
+    {
+      "name": "hydrogen",
+      "model": "hydrogen"
+    },
+    {
+      "name": "flash-1",
+      "model": "flash"
+    },
+    {
+      "name": "flash-2",
+      "model": "flash"
+    },
+    {
+      "name": "flash-3",
+      "model": "flash"
+    }
+  ],
+  "skeptics": [
+    "terra",
+    "hydrogen"
+  ],
+  "fixer": "terra",
+  "repos": [
+    {
+      "name": "my-library",
+      "project": "~/code/my-library",
+      "github": "you/my-library",
+      "remote": "origin",
+      "branch": "main",
+      "testDirs": [
+        "tests"
+      ],
+      "test": {
+        "command": [
+          "~/.local/share/maintainerd/venvs/my-library/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "-rfEp"
+        ],
+        "env": {
+          "PYTHONPATH": "src"
+        },
+        "brokenExitCodes": [
+          2,
+          3,
+          4,
+          5
+        ],
+        "failedPattern": "^(?:FAILED|ERROR) (\\S+)",
+        "passedPattern": "^PASSED (\\S+)",
+        "timeoutSeconds": 900
+      },
+      "autoFix": false,
+      "labels": []
+    }
+  ]
+}
