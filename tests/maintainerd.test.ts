@@ -663,13 +663,177 @@ test("two hunters proving a bug in the same place give one issue that names both
   const { value } = await runBody(wf.huntWorkflow, { repo: "fixture" });
   const status = Object.fromEntries(value.findings.map((found: any) => [found.id, found.status]));
   assert.deepEqual(status, { "r1-hydrogen-1": "filed", "r1-flash-1-1": "corroborated" });
-  assert.deepEqual(log.agents.filter((call) => call.name.startsWith("skeptic-")).map((call) => call.name), ["skeptic-r1-hydrogen-1"]);
+  // Each finding gets its own skeptic; the hint says a peer found the same place.
+  assert.deepEqual(log.agents.filter((call) => call.name.startsWith("skeptic-")).map((call) => call.name).sort(), ["skeptic-r1-flash-1-1", "skeptic-r1-hydrogen-1"]);
   assert.match(log.agents.find((call) => call.name === "skeptic-r1-hydrogen-1")?.options.brief, /flash-1 also proved a bug in the same place/);
   assert.equal(log.issues.length, 1);
   assert.match(log.issues[0].body, /Also found independently by flash-1\./);
+  assert.ok(log.issues[0].body.includes("tests/maintainerd_clamp_twin.test.mjs"), "the twin's test travels with the issue");
   assert.deepEqual(log.starts[0].payload.finding.also, [{ hunter: "flash-1", model: "flash" }]);
+  assert.deepEqual(log.starts[0].payload.finding.files.map((file: any) => file.path), [REPRODUCER.path, twin.path]);
   const scores = stored(kv, "maintainerd/fixture/scores");
   assert.equal(scores["flash-1"].confirmed, 1);
   assert.equal(scores["flash-1"].filed, 0);
   assert.equal(stored(kv, "maintainerd/fixture/finding/r1-flash-1-1").status, "corroborated");
+});
+
+test("a refuted finding does not drag down a confirmed one in the same place", async (t) => {
+  fixture(t);
+  const twin = { ...REPRODUCER, path: "tests/maintainerd_clamp_twin.test.mjs" };
+  const { T3, log } = fakeT3({
+    agent: (name) => {
+      if (name === "hunt-hydrogen") return { summary: "s", inspected: [], findings: [finding(REPRODUCER, "wrong idea about clamp")] };
+      if (name === "hunt-flash-1") return { summary: "s", inspected: [], findings: [finding(twin, "clamp ignores lo")] };
+      if (name.startsWith("hunt-")) return { summary: "s", inspected: [], findings: [] };
+      if (name === "skeptic-r1-hydrogen-1") return { verdict: "refuted", reason: "Wrong expectation.", duplicateOf: "", severity: "low", title: "" };
+      return { verdict: "confirmed", reason: "Real.", duplicateOf: "", severity: "medium", title: "" };
+    },
+  });
+  install(T3);
+  const { value } = await runBody(wf.huntWorkflow, { repo: "fixture" });
+  const status = Object.fromEntries(value.findings.map((found: any) => [found.id, found.status]));
+  assert.deepEqual(status, { "r1-hydrogen-1": "refuted", "r1-flash-1-1": "filed" });
+  assert.equal(log.issues[0].title, "clamp ignores lo");
+});
+
+test("an issue lookup that fails files nothing, and a marked issue is reused", async (t) => {
+  fixture(t);
+  const agent = (name: string) => {
+    if (name === "hunt-flash-1") return { summary: "s", inspected: [], findings: [finding(REPRODUCER)] };
+    if (name.startsWith("hunt-")) return { summary: "s", inspected: [], findings: [] };
+    return { verdict: "confirmed", reason: "Real.", duplicateOf: "", severity: "low", title: "" };
+  };
+  const down = fakeT3({ failList: true, agent });
+  install(down.T3);
+  const failed = await runBody(wf.huntWorkflow, { repo: "fixture", hunters: ["flash-1", "terra"] });
+  assert.equal(failed.value.findings[0].status, "publish-failed");
+  assert.equal(down.log.issues.length, 0);
+
+  const url = "https://github.com/o/r/issues/55";
+  const replay = fakeT3({
+    agent,
+    openIssues: [{ displayKey: "#55", key: "55", title: "clamp ignores its lower bound", url }],
+    issueBodies: { [url]: `${wf.findingMarker("r1-flash-1-1")}base=x -->\nbody` },
+  });
+  install(replay.T3);
+  const reused = await runBody(wf.huntWorkflow, { repo: "fixture", hunters: ["flash-1", "terra"] });
+  assert.equal(replay.log.issues.length, 0, "no second issue");
+  assert.equal(reused.value.findings[0].issue, url);
+  assert.equal(replay.log.starts[0].payload.issue.number, 55);
+});
+
+test("merges: no sneaking through a conflict resolution, the net diff, or a broken upstream", async (t) => {
+  const fx = fixture(t);
+  const repo = fx.repo();
+  const repro = await wf.commitReproducer(repo, [REPRODUCER], "test: reproduce #1", "refs/maintainerd/issue-1");
+  if (repro.verdict !== "reproduced") throw new Error("no reproducer");
+  const check = (commit: string) => wf.verifyFix(repo, { reproCommit: repro.commit, commit, files: [REPRODUCER.path], baseline: [] });
+  const upstream = fx.worktree(repro.base, { ".github/workflows/ci.yml": "on: push\n", "README.md": "hi\n" }, "upstream ci");
+  git(fx.project, "push", "--quiet", "origin", `${upstream.commit}:refs/heads/main`);
+  git(fx.project, "fetch", "--quiet", "origin", "main");
+
+  // The merge commit itself changes a workflow file (an "evil merge").
+  const evil = fx.worktree(repro.commit, { "lib.mjs": FIXED_LIB }, "fix");
+  git(evil.dir, "merge", "--quiet", "--no-commit", "origin/main");
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(`${evil.dir}/.github/workflows/ci.yml`, "on: [push, pull_request]\n");
+  git(evil.dir, "add", ".");
+  git(evil.dir, "commit", "--quiet", "--no-edit");
+  assert.match((await check(git(evil.dir, "rev-parse", "HEAD"))).problems.join(" "), /Merge [0-9a-f]+ touches \.github\/workflows\/ci\.yml/);
+
+  // A merge that keeps the branch's version undoes upstream's change in the pull request.
+  const revert = fx.worktree(repro.commit, { "lib.mjs": FIXED_LIB }, "fix");
+  git(revert.dir, "merge", "--quiet", "-s", "ours", "--no-edit", "origin/main");
+  assert.match((await check(git(revert.dir, "rev-parse", "HEAD"))).problems.join(" "), /The pull request touches \.github\/workflows\/ci\.yml/);
+
+  // Upstream's own suite does not run: the merge cannot be verified.
+  const brokenUpstream = fx.worktree(upstream.commit, { "tests/zz_broken.test.mjs": BROKEN_TEST.content }, "upstream breaks");
+  git(fx.project, "push", "--quiet", "origin", `${brokenUpstream.commit}:refs/heads/main`);
+  const merged = fx.worktree(repro.commit, { "lib.mjs": FIXED_LIB }, "fix");
+  git(merged.dir, "fetch", "--quiet", "origin", "main");
+  git(merged.dir, "merge", "--quiet", "--no-edit", "origin/main");
+  assert.match((await check(git(merged.dir, "rev-parse", "HEAD"))).problems.join(" "), /does not run to a clear result/);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Re-check fixes
+
+test("a test that only errors in setup is not proof", async (t) => {
+  const fx = fixture(t);
+  const setup = {
+    path: "tests/maintainerd_setup.test.mjs",
+    content: `export function testNeedsFixture() { const e = new Error("fixture 'game' not found"); e.name = "SetupError"; throw e; }\n`,
+  };
+  const result = await wf.referee(fx.repo(), git(fx.project, "rev-parse", "HEAD"), [setup]);
+  assert.equal(result.verdict, "broken");
+  assert.match(result.problems.join(" "), /Only setup errors/);
+});
+
+test("one hunter's two findings in one function stay two issues", async (t) => {
+  fixture(t);
+  const second = { ...REPRODUCER, path: "tests/maintainerd_clamp_second.test.mjs" };
+  const { T3, log } = fakeT3({
+    agent: (name) => {
+      if (name === "hunt-flash-1") return { summary: "s", inspected: [], findings: [finding(REPRODUCER, "bug one"), finding(second, "bug two")] };
+      if (name.startsWith("hunt-")) return { summary: "s", inspected: [], findings: [] };
+      return { verdict: "confirmed", reason: "Real.", duplicateOf: "", severity: "low", title: "" };
+    },
+  });
+  install(T3);
+  const { value } = await runBody(wf.huntWorkflow, { repo: "fixture", hunters: ["flash-1", "terra"] });
+  assert.deepEqual(value.findings.map((found: any) => found.status), ["filed", "filed"]);
+  assert.deepEqual(log.issues.map((issue) => issue.title), ["bug one", "bug two"]);
+});
+
+test("a twin of a failed publish is not remembered as settled", async (t) => {
+  fixture(t);
+  const twin = { ...REPRODUCER, path: "tests/maintainerd_clamp_twin.test.mjs" };
+  const { T3, kv } = fakeT3({
+    failList: true,
+    agent: (name) => {
+      if (name === "hunt-hydrogen") return { summary: "s", inspected: [], findings: [finding(REPRODUCER)] };
+      if (name === "hunt-flash-1") return { summary: "s", inspected: [], findings: [finding(twin)] };
+      if (name.startsWith("hunt-")) return { summary: "s", inspected: [], findings: [] };
+      return { verdict: "confirmed", reason: "Real.", duplicateOf: "", severity: "low", title: "" };
+    },
+  });
+  install(T3);
+  const { value } = await runBody(wf.huntWorkflow, { repo: "fixture" });
+  assert.deepEqual(value.findings.map((found: any) => found.status), ["publish-failed", "publish-failed"]);
+  assert.equal(kv.has("maintainerd/fixture/finding/r1-flash-1-1"), false);
+  assert.equal(kv.has("maintainerd/fixture/finding/r1-hydrogen-1"), false);
+});
+
+test("non-ASCII paths cannot slip past the path rules", async (t) => {
+  const fx = fixture(t);
+  const repo = fx.repo();
+  const repro = await wf.commitReproducer(repo, [REPRODUCER], "test: reproduce #1", "refs/maintainerd/issue-1");
+  if (repro.verdict !== "reproduced") throw new Error("no reproducer");
+  const sneaky = fx.worktree(repro.commit, { "lib.mjs": FIXED_LIB, ".github/workflows/tëst.yml": "on: push\n" }, "fix");
+  const result = await wf.verifyFix(repo, { reproCommit: repro.commit, commit: sneaky.commit, files: [REPRODUCER.path], baseline: [] });
+  assert.match(result.problems.join(" "), /touches \.github\/workflows\/tëst\.yml/);
+});
+
+test("a push onto a branch that moved elsewhere is refused, not forced", async (t) => {
+  const fx = fixture(t);
+  const repo = fx.repo();
+  const base = git(fx.project, "rev-parse", "HEAD");
+  const theirs = fx.worktree(base, { "a.txt": "someone else\n" }, "someone pushed");
+  git(fx.project, "push", "--quiet", "origin", `${theirs.commit}:refs/heads/maintainerd/issue-5`);
+  const ours = fx.worktree(base, { "lib.mjs": FIXED_LIB }, "our fix");
+  const refused = await wf.pushCommit(repo, ours.commit, "maintainerd/issue-5");
+  assert.equal(refused.ok, false);
+  assert.equal(git(fx.origin, "rev-parse", "refs/heads/maintainerd/issue-5"), theirs.commit);
+  const onTop = commitMore(theirs.dir, { "lib.mjs": FIXED_LIB }, "builds on it");
+  assert.deepEqual(await wf.pushCommit(repo, onTop, "maintainerd/issue-5"), { ok: true });
+  assert.equal(git(fx.origin, "rev-parse", "refs/heads/maintainerd/issue-5"), onTop);
+});
+
+test("a command that leaves a background process behind still finishes promptly", async () => {
+  const started = Date.now();
+  const result = await wf.realExec("sh", ["-c", "sleep 30 & echo done"], { timeoutMs: 60_000 });
+  assert.equal(result.code, 0);
+  assert.equal(result.timedOut, false);
+  assert.match(result.stdout, /done/);
+  assert.ok(Date.now() - started < 15_000, `took ${Date.now() - started} ms`);
 });

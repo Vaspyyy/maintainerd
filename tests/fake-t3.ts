@@ -11,7 +11,11 @@ export type Script = {
   ask?: (name: string, options: any) => { choice: string; reason?: string } | undefined;
   /** Where a pull request stands after a wait, or undefined for a timeout. */
   prWait?: (name: string, options: any) => { state: string; checks: string; mergeability: string; url?: string } | undefined;
-  openIssues?: { displayKey: string; title: string }[];
+  openIssues?: { displayKey: string; title: string; key?: string; url?: string }[];
+  /** Issue bodies by URL, as `issues.read` returns them. */
+  issueBodies?: Record<string, string>;
+  /** Make `issues.list` fail, as a GitHub hiccup would. */
+  failList?: boolean;
 };
 
 export type Stop = { _tag: "WorkflowStop"; reason: string; skipped: boolean };
@@ -109,7 +113,7 @@ export function fakeT3(script: Script = {}) {
       transaction: (effect: any) => effect,
     },
     issues: {
-      list: (_query: unknown) => Effect.succeed(script.openIssues ?? []),
+      list: (_query: unknown) => (script.failList ? Effect.fail(new Error("GitHub is down")) : Effect.succeed(script.openIssues ?? [])),
       create: (input: any) =>
         Effect.sync(() => {
           log.issues.push(input);
@@ -117,7 +121,7 @@ export function fakeT3(script: Script = {}) {
           return { key: String(number), displayKey: `#${number}`, url: `https://github.com/o/r/issues/${number}` };
         }),
       read: (issue: { url: string }) =>
-        Effect.sync(() => ({ url: issue.url, state: { category: "open", name: "Open" }, states: ISSUE_STATES })),
+        Effect.sync(() => ({ url: issue.url, body: script.issueBodies?.[issue.url] ?? "", state: { category: "open", name: "Open" }, states: ISSUE_STATES })),
       comment: (issue: { url: string }, body: string) => Effect.sync(() => void log.comments.push({ url: issue.url, body })),
       setState: (issue: { url: string }, state: string) => Effect.sync(() => void log.states.push({ url: issue.url, state })),
     },

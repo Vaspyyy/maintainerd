@@ -1,6 +1,6 @@
 # maintainerd
 
-**A bug-hunting fleet that runs inside [T3 Code](https://github.com/pingdotgg/t3code) as a workflow.** Five models look for bugs in your repositories. A bug only counts when it comes with a test that fails. A model from a different family then tries to prove the claim wrong. What survives becomes a GitHub issue, and after one click from you, a pull request with the fix.
+**A bug-hunting fleet that runs inside [T3 Code](https://github.com/pingdotgg/t3code) as a workflow.** Five hunters on three different models look for bugs in your repositories. A bug only counts when it comes with a test that fails. A model from a different family then tries to prove the claim wrong. What survives becomes a GitHub issue, and after one click from you, a pull request with the fix.
 
 ```text
 every 6 hours, per repository
@@ -76,16 +76,18 @@ python3 -m venv ~/.local/share/maintainerd/venvs/my-library
   "command": ["~/.local/share/maintainerd/venvs/my-library/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-rfEp"],
   "env": { "PYTHONPATH": "src" },
   "brokenExitCodes": [2, 3, 4, 5],
-  "failedPattern": "^(?:FAILED|ERROR) (\\S+)",
+  "failedPattern": "^FAILED (\\S+)",
+  "errorPattern": "^ERROR (\\S+)",
   "passedPattern": "^PASSED (\\S+)",
   "timeoutSeconds": 900
 }
 ```
 
 - `command` gets the test files appended, or nothing for the whole suite. `-rfEp` makes pytest name every failed, erroring and passed test.
-- A run counts as **failed** only when it exits non-zero *and* `failedPattern` finds a failing test's name. `brokenExitCodes` (for pytest: interrupted, internal error, usage error, nothing collected), a timeout, a signal, or a non-zero exit with no failing test name all count as **broken**: the tests did not run to a clear result. A reproducer must fail, not break.
-- `failedPattern` also lets a fix be blamed only for tests that passed before.
-- `passedPattern` (optional, recommended) makes a fix prove that the reproducer's tests passed by name, so a fix that merely skips them is caught.
+- A run counts as **failed** only when it exits non-zero *and* names a failing test (`failedPattern`) or an erroring one (`errorPattern`). `brokenExitCodes` (for pytest: interrupted, internal error, usage error, nothing collected), a timeout, a signal, or a non-zero exit with no test name all count as **broken**: the tests did not run to a clear result.
+- A reproducer is proof only when one of its tests **fails** (an assertion). A test that only errors (a missing fixture, a bad import) proves nothing and counts as broken.
+- Failures and errors both count against a fix, but only tests that passed before: the names let maintainerd tell old failures from new ones.
+- `passedPattern` (optional, strongly recommended) makes a fix prove that the reproducer's tests passed by name, so a fix that merely skips them is caught. Without it, the protected paths (below) are the only guard against a fix that switches tests off.
 - A timeout stops the command's whole process tree.
 
 ## Use it
@@ -123,7 +125,7 @@ When a bug is filed, its `maintainerd-bug` run asks you in T3 whether to fix it 
 | `maxFixAttempts` | `3` | Times the fixer may retry after the referee rejects a commit. |
 | `maxPrRevisions` | `3` | Times the fixer may revise a blocked pull request. |
 | `approvalTimeoutDays` | `14` | How long the "Fix it?" question waits. |
-| `repos[]` | | `name`, `project` (the T3 project's folder), `github` (`owner/name`), `remote` (`origin`), `branch` (`main`), `testDirs` (`["tests"]`), `protectedPaths` (`.github/`, `conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`, `pyproject.toml`, `noxfile.py`: paths ending in `/` are folders, others are file names anywhere), `reproducerExample`, `test` (above), `autoFix` (`false`), `labels` (`[]`, must exist on GitHub), `enabled` (`true`). |
+| `repos[]` | | `name`, `project` (the T3 project's folder), `github` (`owner/name`), `remote` (`origin`), `branch` (`main`), `testDirs` (`["tests"]`), `protectedPaths` (default: `.github/` plus the files that decide how tests run in Python, JavaScript/TypeScript and Rust projects, such as `conftest.py`, `pyproject.toml`, `package.json`, `jest.config.*`, `vitest.config.*`, `Makefile`, `Cargo.toml`; paths ending in `/` are folders, others are file names anywhere), `reproducerExample`, `test` (above), `autoFix` (`false`), `labels` (`[]`, must exist on GitHub), `enabled` (`true`). |
 
 ## What it remembers
 

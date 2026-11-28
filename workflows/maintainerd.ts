@@ -36,6 +36,8 @@ export type TestConfig = {
   env: Record<string, string>;
   brokenExitCodes: number[];
   failedPattern: string;
+  /** Tests that errored (setup, fixtures). They count against a fix, but never as proof of a bug. */
+  errorPattern: string;
   /** When set, a fix must show the reproducer's tests by name as passed, not just exit 0. */
   passedPattern: string;
   timeoutSeconds: number;
@@ -79,7 +81,14 @@ export type FleetConfig = {
 /** Where fleet.json lives: $MAINTAINERD_CONFIG, or ~/.config/maintainerd/fleet.json. */
 export const configPath = () => process.env.MAINTAINERD_CONFIG ?? path.join(homedir(), ".config", "maintainerd", "fleet.json");
 
-export const DEFAULT_PROTECTED = [".github/", "conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "noxfile.py"];
+/** Files that decide how tests run, across common ecosystems, so a fix cannot quietly switch them off. */
+export const DEFAULT_PROTECTED = [
+  ".github/",
+  "conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "noxfile.py",
+  "package.json", "jest.config.js", "jest.config.cjs", "jest.config.mjs", "jest.config.ts",
+  "vitest.config.js", "vitest.config.mjs", "vitest.config.ts", "vitest.config.mts",
+  "Makefile", "Cargo.toml",
+];
 
 export const DEFAULT_LENSES = [
   "Round trips: loading, editing and saving must keep everything the edit did not touch (comments, order, unknown fields, formatting).",
@@ -229,7 +238,8 @@ export function parseConfig(raw: unknown, source = "fleet.json"): FleetConfig {
       if (!Array.isArray(broken) || broken.some((code) => !Number.isInteger(code))) problems.push(`${where}.test.brokenExitCodes must be a list of whole numbers`);
       const failedPattern = text(rawTest, "failedPattern", `${where}.test`, "^FAILED (\\S+)");
       const passedPattern = rawTest.passedPattern === undefined ? "" : String(rawTest.passedPattern);
-      for (const [name, pattern] of [["failedPattern", failedPattern], ["passedPattern", passedPattern]]) {
+      const errorPattern = rawTest.errorPattern === undefined ? "" : String(rawTest.errorPattern);
+      for (const [name, pattern] of [["failedPattern", failedPattern], ["passedPattern", passedPattern], ["errorPattern", errorPattern]]) {
         try {
           new RegExp(pattern, "m");
         } catch {
@@ -257,6 +267,7 @@ export function parseConfig(raw: unknown, source = "fleet.json"): FleetConfig {
           env,
           brokenExitCodes: Array.isArray(broken) ? (broken as number[]) : [],
           failedPattern,
+          errorPattern,
           passedPattern,
           timeoutSeconds: number(rawTest, "timeoutSeconds", `${where}.test`, 900, 10),
         },
@@ -325,12 +336,15 @@ export function realExec(command: string, args: string[], options: ExecOptions =
       stdio: ["pipe", "pipe", "pipe"],
       detached: true,
     });
+    // Keep the newest 32 MB of each stream: test runners print their summary at the end.
     const out: Buffer[] = [];
     const err: Buffer[] = [];
-    let size = 0;
+    const sizes = new Map<Buffer[], number>([[out, 0], [err, 0]]);
     const keep = (into: Buffer[]) => (chunk: Buffer) => {
-      size += chunk.length;
-      if (size < 64 * 1024 * 1024) into.push(chunk);
+      into.push(chunk);
+      let size = (sizes.get(into) ?? 0) + chunk.length;
+      while (size > 32 * 1024 * 1024 && into.length > 1) size -= (into.shift() as Buffer).length;
+      sizes.set(into, size);
     };
     child.stdout.on("data", keep(out));
     child.stderr.on("data", keep(err));
@@ -350,26 +364,40 @@ export function realExec(command: string, args: string[], options: ExecOptions =
         signal: signal ?? null,
       });
     };
+    const killGroup = () => {
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // The group is already gone.
+      }
+    };
+    /** Whatever still holds a pipe after `ms`, stop waiting for it and finish with this result. */
+    const stopWaiting = (ms: number, code: number | null, signal: NodeJS.Signals | null) => {
+      if (grace) return;
+      grace = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish(code, signal);
+      }, ms);
+    };
     const timer = options.timeoutMs === undefined
       ? undefined
       : setTimeout(() => {
           timedOut = true;
-          try {
-            if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
-          } catch {
-            child.kill("SIGKILL");
-          }
-          // Whatever still holds a pipe, stop waiting for it.
-          grace = setTimeout(() => {
-            child.stdout.destroy();
-            child.stderr.destroy();
-            finish(null, "SIGKILL");
-          }, 5000);
+          killGroup();
+          child.kill("SIGKILL");
+          stopWaiting(5000, null, "SIGKILL");
         }, options.timeoutMs);
     child.on("error", (error) => {
       if (timer) clearTimeout(timer);
       settled = true;
       reject(new Error(`Could not run ${command}: ${error.message}`));
+    });
+    // When the command itself exits, leftovers in its group (a test server, a daemon) are stopped
+    // too, and the result is the command's own exit code even if a leftover held a pipe open.
+    child.on("exit", (code, signal) => {
+      killGroup();
+      stopWaiting(5000, code, signal);
     });
     child.on("close", finish);
     child.stdin.on("error", () => {});
@@ -431,7 +459,12 @@ export async function withCheckout<A>(project: string, commit: string, work: (di
   }
 }
 
-export type TestRun = { verdict: "passed" | "failed" | "broken"; exitCode: number; failed: string[]; passed: string[]; tail: string };
+/**
+ * `failed`: tests that failed; `errored`: tests that errored in setup; `passed`: tests that passed
+ * (when the config can see them). "failed" as a verdict needs a non-zero exit and a named failure
+ * or error; a crash with no names is "broken".
+ */
+export type TestRun = { verdict: "passed" | "failed" | "broken"; exitCode: number; failed: string[]; errored: string[]; passed: string[]; tail: string };
 
 const namesMatching = (pattern: string, output: string) =>
   pattern === "" ? [] : [...new Set([...output.matchAll(new RegExp(pattern, "gm"))].map((match) => match[1] ?? match[0]))].sort();
@@ -446,24 +479,25 @@ export async function runTests(test: TestConfig, dir: string, targets: string[])
   });
   const output = `${result.stdout}\n${result.stderr}`;
   const failed = namesMatching(test.failedPattern, output);
+  const errored = namesMatching(test.errorPattern, output).filter((name) => !failed.includes(name));
   const passed = namesMatching(test.passedPattern, output);
   // "failed" needs the name of a failing test: a crash, a signal or an exit code the config calls
   // broken is not evidence about any test, so it counts as broken.
   const crashed = result.timedOut || Boolean(result.signal) || test.brokenExitCodes.includes(result.code);
-  const verdict = crashed ? "broken" : result.code === 0 ? "passed" : failed.length > 0 ? "failed" : "broken";
+  const verdict = crashed ? "broken" : result.code === 0 ? "passed" : failed.length + errored.length > 0 ? "failed" : "broken";
   const note = result.timedOut
     ? `\n[stopped after ${test.timeoutSeconds} seconds]`
     : result.signal ? `\n[killed by ${result.signal}]` : verdict === "broken" && !crashed ? `\n[exit ${result.code} without a failing test name]` : "";
-  return { verdict, exitCode: result.code, failed, passed, tail: `${tail(output)}${note}` };
+  return { verdict, exitCode: result.code, failed, errored, passed, tail: `${tail(output)}${note}` };
 }
 
 export type ReproFile = { path: string; content: string };
 
 /** Why these reproducer files cannot go into `dir`: only new files inside the test folders. */
-export function reproducerProblems(files: readonly ReproFile[], testDirs: string[], dir: string): string[] {
+export function reproducerProblems(files: readonly ReproFile[], testDirs: string[], dir: string, most = 3): string[] {
   const problems: string[] = [];
   if (files.length === 0) problems.push("The finding has no test file.");
-  if (files.length > 3) problems.push("A finding may add at most 3 test files.");
+  if (files.length > most) problems.push(`A finding may add at most ${most} test files.`);
   for (const file of files) {
     const clean = path.posix.normalize(file.path.replace(/\\/g, "/")).replace(/^\.\//, "");
     if (clean !== file.path.replace(/^\.\//, "") || clean.startsWith("../") || path.posix.isAbsolute(clean))
@@ -531,6 +565,10 @@ export async function referee(repo: RepoConfig, base: string, files: readonly Re
     if (problems.length > 0) return { verdict: "invalid", exitCode: null, problems, failed: [], tail: "" };
     const written = await writeFiles(dir, files);
     const run = await runTests(repo.test, dir, written);
+    // Proof is a test that fails on an assertion. A test that only errors (a missing fixture, a
+    // wrong import) proves nothing about the code.
+    if (run.verdict === "failed" && run.failed.length === 0)
+      return { verdict: "broken", exitCode: run.exitCode, problems: [`Only setup errors, no failing assertion: ${run.errored.join(", ")}.`], failed: [], tail: run.tail };
     const verdict = run.verdict === "failed" ? "reproduced" : run.verdict === "passed" ? "passes" : "broken";
     return { verdict, exitCode: run.exitCode, problems: [], failed: run.failed, tail: run.tail };
   });
@@ -547,11 +585,12 @@ export type ReproCommit =
 export async function commitReproducer(repo: RepoConfig, files: readonly ReproFile[], message: string, ref: string): Promise<ReproCommit> {
   const base = await fetchBranch(repo);
   return withCheckout(repo.project, base, async (dir): Promise<ReproCommit> => {
-    const problems = reproducerProblems(files, repo.testDirs, dir);
+    // Up to 9 files: one bug can carry the tests of every hunter who proved it.
+    const problems = reproducerProblems(files, repo.testDirs, dir, 9);
     if (problems.length > 0) return { verdict: "invalid", base, tail: "", problems };
     const written = await writeFiles(dir, files);
     const run = await runTests(repo.test, dir, written);
-    if (run.verdict !== "failed") return { verdict: run.verdict === "passed" ? "passes" : "broken", base, tail: run.tail, problems: [] };
+    if (run.verdict !== "failed" || run.failed.length === 0) return { verdict: run.verdict === "passed" ? "passes" : "broken", base, tail: run.tail, problems: [] };
     await git(dir, ["add", "--", ...written]);
     // No hooks and no signing: either could wait for a person (a pinentry window) on this machine.
     await git(dir, ["-c", "commit.gpgsign=false", "commit", "--quiet", "--no-verify", "-m", message]);
@@ -565,7 +604,7 @@ export async function commitReproducer(repo: RepoConfig, files: readonly ReproFi
 export async function suiteBaseline(repo: RepoConfig, commit: string): Promise<{ verdict: TestRun["verdict"]; failed: string[]; tail: string }> {
   return withCheckout(repo.project, commit, async (dir) => {
     const run = await runTests(repo.test, dir, []);
-    return { verdict: run.verdict, failed: run.failed, tail: run.tail };
+    return { verdict: run.verdict, failed: [...run.failed, ...run.errored], tail: run.tail };
   });
 }
 
@@ -626,12 +665,33 @@ export async function verifyFix(
     problems.push(`Commit ${short(commit)} does not build on ${short(check.pushed)}, which is already pushed. Add commits on top of it; never rebase, amend or reset.`);
     return result(commit);
   }
-  const changed = (await git(repo.project, ["diff", "--name-only", check.reproCommit, commit])).split("\n").filter(Boolean);
+  const changed = (await git(repo.project, ["diff", "--no-renames", "--name-only", "-z", check.reproCommit, commit])).split("\0").filter(Boolean);
   if (changed.length === 0) problems.push("The commit changes nothing compared with the reproducer commit.");
   for (const file of changed.filter((path) => check.files.includes(path))) problems.push(`The result changes the reproducer test ${file}. Fix the library code instead.`);
 
   const upstream = `${repo.remote}/${repo.branch}`;
   await fetchBranch(repo);
+  /** The rules for one changed path; `where` says which commit or diff changed it. */
+  const judge = (where: string, status: string, file: string, reproducerMayBeAdded: boolean) => {
+    if (check.files.includes(file)) {
+      if (!(reproducerMayBeAdded && status.startsWith("A"))) problems.push(`${where} changes the reproducer test ${file}. Fix the library code instead.`);
+    } else if (isProtected(file, repo.protectedPaths))
+      problems.push(`${where} touches ${file}, which fixers may not change (${repo.protectedPaths.join(", ")}), even if a later commit undoes it.`);
+    else if (!status.startsWith("A") && repo.testDirs.some((dir) => file.startsWith(`${dir}/`)))
+      problems.push(`${where} changes the existing test file ${file}. Add new tests instead; if an existing test asserts the old behavior, return "blocked" and say so.`);
+  };
+  /** `--name-status -z` output (no renames): status and path alternate, NUL-separated, never quoted. */
+  const statusLines = (text: string) => {
+    const parts = text.split("\0").filter((part) => part !== "");
+    const changes: { status: string; paths: string[] }[] = [];
+    for (let index = 0; index + 1 < parts.length; index += 2) changes.push({ status: parts[index], paths: [parts[index + 1]] });
+    return changes;
+  };
+  const rawGit = async (args: string[]) => {
+    const run = await io.exec("git", ["-C", repo.project, ...args]);
+    if (run.code !== 0) throw new Error(`git ${args.join(" ")} failed: ${run.stderr.trim().slice(0, 500)}`);
+    return run.stdout;
+  };
   const chain = (await git(repo.project, ["rev-list", "--first-parent", "--parents", `${check.reproCommit}..${commit}`])).split("\n").filter(Boolean);
   let merges = 0;
   for (const line of chain) {
@@ -641,28 +701,29 @@ export async function verifyFix(
       for (const merged of parents.slice(1))
         if (!(await gitOk(repo.project, ["merge-base", "--is-ancestor", merged, upstream])))
           problems.push(`Merge ${short(sha)} brings in ${short(merged)}, which is not on ${upstream}. Only merge ${upstream}.`);
+      // What the merge itself made: files that match none of its parents (conflict resolutions).
+      for (const file of (await rawGit(["diff-tree", "--cc", "--no-commit-id", "--name-only", "-z", "-r", sha])).split("\0").filter(Boolean))
+        judge(`Merge ${short(sha)}`, "M", file, false);
       continue;
     }
-    const changes = (await git(repo.project, ["diff-tree", "--no-commit-id", "--name-status", "-r", sha])).split("\n").filter(Boolean);
-    for (const change of changes) {
-      const [status, ...paths] = change.split("\t");
-      for (const file of paths) {
-        if (check.files.includes(file)) problems.push(`Commit ${short(sha)} changes the reproducer test ${file}. Fix the library code instead.`);
-        else if (isProtected(file, repo.protectedPaths))
-          problems.push(`Commit ${short(sha)} touches ${file}, which fixers may not change (${repo.protectedPaths.join(", ")}), even if a later commit undoes it.`);
-        else if (!status.startsWith("A") && repo.testDirs.some((dir) => file.startsWith(`${dir}/`)))
-          problems.push(`Commit ${short(sha)} changes the existing test file ${file}. Add new tests instead; if an existing test asserts the old behavior, return "blocked" and say so.`);
-      }
-    }
+    for (const change of statusLines(await rawGit(["diff-tree", "--no-commit-id", "--no-renames", "--name-status", "-z", "-r", sha])))
+      for (const file of change.paths) judge(`Commit ${short(sha)}`, change.status, file, false);
   }
+  // What the pull request will show: the branch against the upstream commit it now builds on.
+  const prBase = await git(repo.project, ["merge-base", commit, upstream]);
+  for (const change of statusLines(await rawGit(["diff", "--no-renames", "--name-status", "-z", prBase, commit])))
+    for (const file of change.paths) judge("The pull request", change.status, file, true);
   if (problems.length > 0) return result(commit);
 
   // After a merge, failures that came in with the upstream branch are not the fixer's.
   let baseline = check.baseline;
   if (merges > 0) {
-    const mergedBase = await git(repo.project, ["merge-base", commit, upstream]);
-    const upstreamRun = await withCheckout(repo.project, mergedBase, (dir) => runTests(repo.test, dir, []));
-    baseline = [...new Set([...baseline, ...upstreamRun.failed])];
+    const upstreamRun = await withCheckout(repo.project, prBase, (dir) => runTests(repo.test, dir, []));
+    if (upstreamRun.verdict === "broken") {
+      problems.push(`The test suite of ${upstream} (${short(prBase)}) does not run to a clear result, so the merge cannot be verified.`);
+      return result(commit, { suiteTail: upstreamRun.tail });
+    }
+    baseline = [...new Set([...baseline, ...upstreamRun.failed, ...upstreamRun.errored])];
   }
 
   return withCheckout(repo.project, commit, async (dir) => {
@@ -673,16 +734,28 @@ export async function verifyFix(
       if (missing.length > 0) problems.push(`The reproducer exits cleanly, but these of its tests did not pass by name (skipped or not collected?): ${missing.join(", ")}.`);
     }
     const suite = await runTests(repo.test, dir, []);
-    const newFailures = suite.failed.filter((id) => !baseline.includes(id));
+    const newFailures = [...suite.failed, ...suite.errored].filter((id) => !baseline.includes(id));
     if (suite.verdict === "broken") problems.push(`The test suite did not run to a clear result (exit ${suite.exitCode}); see its output.`);
     else if (newFailures.length > 0) problems.push(`These tests passed before and fail now: ${newFailures.slice(0, 20).join(", ")}.`);
     return result(commit, { reproducerTail: reproducer.tail, suiteTail: suite.tail, newFailures });
   });
 }
 
-/** Pushes a verified commit to `branch` on the remote. A push that is not a fast-forward is refused by git. */
-export async function pushCommit(repo: RepoConfig, commit: string, branch: string): Promise<void> {
+/**
+ * Pushes a verified commit to `branch` on the remote, only as a fast-forward. If the remote branch
+ * moved in a way the commit does not build on (someone pushed, GitHub's "Update branch", a branch
+ * left from earlier), nothing is pushed and the reason comes back.
+ */
+export async function pushCommit(repo: RepoConfig, commit: string, branch: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const listed = await git(repo.project, ["ls-remote", repo.remote, `refs/heads/${branch}`]);
+  const remote = listed.split(/\s+/)[0] ?? "";
+  if (remote !== "" && remote !== commit) {
+    if (!(await gitOk(repo.project, ["cat-file", "-e", `${remote}^{commit}`]))) await git(repo.project, ["fetch", "--quiet", repo.remote, `refs/heads/${branch}`]);
+    if (!(await gitOk(repo.project, ["merge-base", "--is-ancestor", remote, commit])))
+      return { ok: false, reason: `${branch} on ${repo.remote} is at ${remote.slice(0, 12)}, and ${commit.slice(0, 12)} does not build on it (someone pushed to it, or GitHub updated it).` };
+  }
   await git(repo.project, ["push", "--quiet", repo.remote, `${commit}:refs/heads/${branch}`]);
+  return { ok: true };
 }
 
 /** Opens the pull request with gh, or returns the one that is already open for `head`. */
@@ -907,10 +980,9 @@ export type Candidate = {
   fixIdea: string;
 };
 
-export function skepticBrief(candidate: Candidate, refereeTail: string, ctx: HuntContext, finderLabel: string): string {
+export function skepticBrief(candidate: Candidate, refereeTail: string, ctx: HuntContext, finderLabel: string, peers: string[] = []): string {
   const { repo } = ctx;
-  const also = (candidate.also ?? []).map((other) => other.hunter);
-  return `You are the skeptic. Another model in the maintainerd fleet (${candidate.hunter}, ${finderLabel}) claims a bug in ${repo.github}. Your checkout is at the same commit, ${ctx.base.slice(0, 12)}. Your job is to find out whether the claim is wrong. Its test fails, but a failing test can still be a wrong test.${also.length > 0 ? ` (${also.join(", ")} also proved a bug in the same place this round, independently. That is a hint, not proof.)` : ""}
+  return `You are the skeptic. Another model in the maintainerd fleet (${candidate.hunter}, ${finderLabel}) claims a bug in ${repo.github}. Your checkout is at the same commit, ${ctx.base.slice(0, 12)}. Your job is to find out whether the claim is wrong. Its test fails, but a failing test can still be a wrong test.${peers.length > 0 ? ` (${peers.join(", ")} also proved a bug in the same place this round, independently. That is a hint, not proof.)` : ""}
 
 ## The claim
 Title: ${candidate.title}
@@ -1292,7 +1364,11 @@ export const bugWorkflow = T3.workflow(
 
       const branch = `maintainerd/issue-${bug.issue.number}`;
       let pushed = firstCheck.check.commit;
-      yield* T3.step("push", { returns: Schema.Json, retry: { times: 2 } }, Effect.as(promise(() => pushCommit(repo, pushed, branch)), null));
+      const firstPush: { ok: boolean; reason?: string } = yield* T3.step("push", { returns: Schema.Json, retry: { times: 2 } }, promise(() => pushCommit(repo, pushed, branch)));
+      if (!firstPush.ok) {
+        yield* T3.step("push-refused", { returns: Schema.Json }, Effect.as(T3.issues.comment(issue, `maintainerd has a verified fix but did not push it: ${firstPush.reason}`), null));
+        return yield* T3.stop(`Not pushed: ${firstPush.reason}`);
+      }
       const pr: { url: string; number: number } = yield* T3.step(
         "pull-request",
         { returns: Schema.Json, retry: { times: 2 } },
@@ -1351,7 +1427,8 @@ export const bugWorkflow = T3.workflow(
           );
           if (!check.ok) return yield* T3.stop(`The revision for ${pr.url} did not pass the referee; it is the owner's now.`);
           pushed = check.check.commit;
-          yield* T3.step(`push-${revisions}`, { returns: Schema.Json, retry: { times: 2 } }, Effect.as(promise(() => pushCommit(repo, pushed, branch)), null));
+          const pushedNow: { ok: boolean; reason?: string } = yield* T3.step(`push-${revisions}`, { returns: Schema.Json, retry: { times: 2 } }, promise(() => pushCommit(repo, pushed, branch)));
+          if (!pushedNow.ok) return yield* T3.stop(`${pr.url}: the revision was not pushed. ${pushedNow.reason} The pull request is the owner's now.`);
           continue;
         }
         yield* T3.pullRequests.wait(`merge-${look}`, watched, { until: "merged", timeout: "6 hours" });
@@ -1489,24 +1566,17 @@ export const huntWorkflow = T3.workflow(
       );
       const proven = candidates.filter((_, index) => verdicts[index].outcome === "done" && verdicts[index].value?.verdict === "reproduced");
 
-      // Hunters on different models often prove the same bug. One issue, naming every finder.
+      // Two findings are "the same place" only when different hunters name the same file and the
+      // same (known) symbol. One hunter's two findings in one function stay separate.
       const placeOf = (candidate: Candidate) => `${path.posix.normalize(candidate.path.replace(/^\.\//, "")).toLowerCase()}#${candidate.symbol.trim().toLowerCase()}`;
-      const primaries: Candidate[] = [];
-      const twins: Record<string, Candidate> = {};
-      for (const candidate of proven) {
-        const first = primaries.find((other) => placeOf(other) === placeOf(candidate));
-        if (first === undefined) primaries.push(candidate);
-        else {
-          first.also = [...(first.also ?? []), { hunter: candidate.hunter, model: candidate.model }];
-          twins[candidate.id] = first;
-        }
-      }
+      const samePlace = (a: Candidate, b: Candidate) => a.hunter !== b.hunter && a.symbol.trim() !== "" && placeOf(a) === placeOf(b);
+      const peersOf = (candidate: Candidate) => proven.filter((other) => samePlace(other, candidate)).map((other) => other.hunter);
 
       // 3. A skeptic from another model family tries to refute each proven bug (four at a time).
       const skeptics: { name: string; result: AgentTry<VerdictValue> }[] = yield* all(
-        primaries.map((candidate) => {
+        proven.map((candidate) => {
           const skeptic = pickSkeptic(config, candidate.model, candidate.id);
-          const proof = verdicts[candidates.indexOf(candidate)].value?.tail ?? "";
+          const proof = verdicts[candidates.findIndex((other) => other.id === candidate.id)].value?.tail ?? "";
           return T3.agent
             .try(`skeptic-${candidate.id}`, {
               project: repo.project,
@@ -1514,7 +1584,7 @@ export const huntWorkflow = T3.workflow(
               title: `maintainerd: ${skeptic} checks ${candidate.id}`,
               workspace: { type: "worktree", baseRef: base, startFromOrigin: false },
               runtimeMode: config.runtimeMode,
-              brief: skepticBrief(candidate, proof, ctx, label(candidate.model)),
+              brief: skepticBrief(candidate, proof, ctx, label(candidate.model), peersOf(candidate)),
               returns: Verdict,
               timeout: `${config.skepticTimeoutMinutes} minutes`,
             })
@@ -1531,35 +1601,51 @@ export const huntWorkflow = T3.workflow(
         else if (verdict.value?.verdict !== "reproduced")
           outcomes[candidate.id] = { status: verdict.value?.verdict ?? "invalid", issue: null, reason: (verdict.value?.problems ?? []).join(" ") || tail(verdict.value?.tail ?? "", 5, 400) };
       }
-      for (const [index, candidate] of primaries.entries()) {
+      // Confirmed bugs in the same place become one issue that names every finder and carries
+      // every finder's test: one fix passes them all if it is one bug, and must fix both if not.
+      const confirmed: { candidate: Candidate; skeptic: string; judged: VerdictValue }[] = [];
+      for (const [index, candidate] of proven.entries()) {
         const { name: skeptic, result } = skeptics[index];
-        if (result.outcome !== "done") {
-          outcomes[candidate.id] = { status: "skeptic-failed", issue: null, reason: result.reason };
+        if (result.outcome !== "done") outcomes[candidate.id] = { status: "skeptic-failed", issue: null, reason: result.reason };
+        else if (result.value.verdict !== "confirmed")
+          outcomes[candidate.id] = { status: result.value.verdict, issue: result.value.duplicateOf || null, reason: result.value.reason };
+        else confirmed.push({ candidate, skeptic, judged: result.value });
+      }
+      const groups: typeof confirmed = [];
+      const twins: Record<string, Candidate> = {};
+      for (const entry of confirmed) {
+        const first = groups.find(
+          (group) => samePlace(group.candidate, entry.candidate) && !(group.candidate.also ?? []).some((other) => other.hunter === entry.candidate.hunter),
+        );
+        if (first === undefined) {
+          groups.push({ ...entry, candidate: { ...entry.candidate, files: [...entry.candidate.files] } });
           continue;
         }
-        const judged = result.value;
-        if (judged.verdict !== "confirmed") {
-          outcomes[candidate.id] = { status: judged.verdict, issue: judged.duplicateOf || null, reason: judged.reason };
-          continue;
-        }
+        const primary = first.candidate;
+        primary.also = [...(primary.also ?? []), { hunter: entry.candidate.hunter, model: entry.candidate.model }];
+        const taken = new Set(primary.files.map((file) => file.path));
+        for (const file of entry.candidate.files) if (!taken.has(file.path) && primary.files.length < 9) primary.files.push(file);
+        twins[entry.candidate.id] = primary;
+      }
+
+      for (const { candidate, skeptic, judged } of groups) {
         if (dryRun) {
           outcomes[candidate.id] = { status: "would-file", issue: null, reason: judged.reason };
           continue;
         }
         const title = noMentions(judged.title.trim() || candidate.title);
-        const proof = verdicts[candidates.indexOf(candidate)].value?.tail ?? "";
-        // Three steps, so a crash between them repeats none of the earlier ones. The issue step
-        // reuses an open issue with the very same title, which also covers a crash right after
-        // GitHub created the issue but before T3 saved the step.
+        const proof = verdicts[candidates.findIndex((other) => other.id === candidate.id)].value?.tail ?? "";
+        // Two steps, so a crash between them repeats neither. The issue step first looks for an
+        // open issue with this title that carries this finding's marker: that covers a crash right
+        // after GitHub created the issue but before T3 saved the step. A failed lookup fails the
+        // step (better no issue this round than a duplicate).
         const filed: { outcome: string; value?: { number: number; url: string }; reason?: string } = yield* T3.step.try(
           `issue-${candidate.id}`,
           { returns: Schema.Json },
           Effect.gen(function* () {
-            const open: { key: string; title: string; url: string }[] = yield* T3.issues
-              .list({ project: repo.project, state: "open", limit: 100 })
-              .pipe(Effect.orElseSucceed(() => []));
+            const open: { key: string; title: string; url: string }[] = yield* T3.issues.list({ project: repo.project, state: "open", query: title, limit: 50 });
             for (const same of open.filter((issue) => issue.title.trim() === title)) {
-              const detail: { body?: string } = yield* T3.issues.read({ project: repo.project, url: same.url }).pipe(Effect.orElseSucceed(() => ({})));
+              const detail: { body?: string } = yield* T3.issues.read({ project: repo.project, url: same.url });
               if ((detail.body ?? "").includes(findingMarker(candidate.id))) return { number: issueNumber(same.url, same.key), url: same.url };
             }
             const created: { key: string; url: string } = yield* T3.issues.create({
@@ -1604,9 +1690,11 @@ export const huntWorkflow = T3.workflow(
           : { status: "filed-without-fix-run", issue: url, reason: started.reason ?? "" };
       }
       const CONFIRMED = ["filed", "filed-without-fix-run", "would-file", "publish-failed"];
+      // A twin shares its primary's fate. Only a twin of a filed (or would-be-filed) bug counts as
+      // settled; a twin of a failed publish stays transient, so the bug is not forgotten.
       for (const [id, first] of Object.entries(twins)) {
         const theirs = outcomes[first.id];
-        outcomes[id] = CONFIRMED.includes(theirs.status)
+        outcomes[id] = ["filed", "filed-without-fix-run", "would-file"].includes(theirs.status)
           ? { status: "corroborated", issue: theirs.issue, reason: `Same place as ${first.id}, found independently.` }
           : { ...theirs, reason: `Same place as ${first.id}: ${theirs.reason}` };
       }
@@ -1640,7 +1728,7 @@ export const huntWorkflow = T3.workflow(
               symbol: candidate.symbol,
               finder: candidate.hunter,
               status: outcome.status,
-              issue: null,
+              issue: outcome.issue,
               at: now,
               reason: outcome.reason.slice(0, 500),
             });

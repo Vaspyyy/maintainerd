@@ -85,7 +85,8 @@
           4,
           5
         ],
-        "failedPattern": "^(?:FAILED|ERROR) (\\S+)",
+        "failedPattern": "^FAILED (\\S+)",
+        "errorPattern": "^ERROR (\\S+)",
         "passedPattern": "^PASSED (\\S+)",
         "timeoutSeconds": 900
       },

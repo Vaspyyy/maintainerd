@@ -29,7 +29,7 @@ for (const file of files) {
   for (const [name, fn] of Object.entries(mod)) {
     if (!name.startsWith("test") || typeof fn !== "function") continue;
     try { await fn(); console.log("PASSED " + file + "::" + name); }
-    catch (error) { failed++; console.log("FAILED " + file + "::" + name + " - " + error.message); }
+    catch (error) { failed++; console.log((error.name === "SetupError" ? "ERROR " : "FAILED ") + file + "::" + name + " - " + error.message); }
   }
 }
 process.exit(failed > 0 ? 1 : 0);
@@ -120,7 +120,7 @@ export function makeFixture(overrides: Record<string, unknown> = {}): Fixture {
             project,
             github: "o/r",
             testDirs: ["tests"],
-            test: { command: ["node", "run-tests.mjs"], brokenExitCodes: [2], failedPattern: "^FAILED (\\S+)", passedPattern: "^PASSED (\\S+)", timeoutSeconds: 60 },
+            test: { command: ["node", "run-tests.mjs"], brokenExitCodes: [2], failedPattern: "^FAILED (\\S+)", errorPattern: "^ERROR (\\S+::\\S+)", passedPattern: "^PASSED (\\S+)", timeoutSeconds: 60 },
             protectedPaths: [".github/", "conftest.py", "run-tests.mjs"],
           },
         ],
