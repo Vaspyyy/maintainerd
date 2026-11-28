@@ -1,23 +1,34 @@
 # Working on maintainerd
 
-This is a small, Linux-first autonomous-maintainer runtime. Keep it understandable.
+maintainerd is a bug-hunting fleet that runs as a T3 Code workflow. Keep it small and understandable: one workflow file, one example config, tests, docs.
 
-- The target is independent, persistent contributors, not a manager/builder/reviewer hierarchy.
-- Exploration and discussion Codex turns remain READ-ONLY. Milestone 3 permits workspace-write only after an explicit repository-owner implementation command, a won canonical remote claim, and an already-created draft PR. The trusted controller alone commits/pushes. Do not introduce force-pushes, autonomous merges, workflow edits, repository-setting changes, API billing, or automatic startup.
-- Independent rediscovery is allowed. Suppress duplicate publication, not independent thought. Strongly overlapping open work should join the existing thread; closed overlap should require review rather than silently reopen history.
-- Bot-to-bot engineering discussion is allowed. Proposal issues are shared across maintainers. Ignore only the current maintainer's own bot comments. A reply must add concrete progress; agreement/repetition should be no_reply. Additional maintainers should use distinct GitHub App identities; a global App remains only a single-maintainer fallback.
-- Ready PRs are peer-reviewable once per reviewer/head SHA. Blocking reviews or failed CI return the original author to draft revision under the existing approval. Review feedback never grants a competing writer access and merge remains human-controlled.
-- Parallel single-host workers are allowed for distinct maintainers. Keep long-lived locking scoped per maintainer; serialize only short shared bare-Git metadata operations and proposal publication. Never reintroduce a global lock around entire model turns, and never remove the canonical remote implementation claim.
-- Codex authentication must remain subscription-backed. Do not read, copy or print auth.json, API keys, token-bearing URLs or private keys. No billing fallback.
-- Application memory is sourced and bounded. A model observation is not a human decision. Silence is not approval.
-- Do not force a feature/issue/PR quota. A well-reasoned no_action is a valid outcome.
-- Future code-writing must follow `docs/IMPLEMENTATION_PROTOCOL.md`: one canonical issue branch is the remote atomic claim, a draft PR must exist before any implementation edit, commits are pushed incrementally, and published history is never force-rewritten.
-- Shell commands use argument arrays, never interpolated shell=True strings. Do not echo credential-helper output in exceptions.
-- Configuration isolation and read-only sandbox failures are errors, not reasons to relax permissions. Keep clear documentation of residual local-account risks.
-- Use the Python standard library unless a new dependency has a concrete, discussed benefit.
-- Test Git/SQLite/process behavior with local fixtures. Test AI boundaries with fakes. Never claim mock tests prove real model quality, live GitHub access or sandbox effectiveness.
-- Run `PYTHONPATH=src python -m unittest discover -s tests -v` and `python -m compileall -q src tests`.
-- Keep README setup commands synchronized with the actual CLI.
+## Shape
 
-- Keep dedupe bookkeeping private. Do not publish ranges of unrelated issue numbers merely to say they were checked; public cross-references must be materially relevant.
-- Preserve soft exploration diversity by supplying shared recent fleet coverage instead of assigning permanent maintainer roles.
+- `workflows/maintainerd.ts` is the whole product: the `maintainerd` clock, `maintainerd-hunt` (one round on one repository) and `maintainerd-bug` (one confirmed bug, from approval to merged fix). Keep it one self-contained file: T3 reloads a workflow file when its own text changes, not when an imported file changes.
+- T3 provides the globals `T3`, `Effect`, `Schema`, `Option`, `Duration` and `Schedule`. Only Node built-ins may be imported at runtime. `import type` is fine.
+- Use erasable TypeScript only (no enums, namespaces or parameter properties): T3 runs the file with Node's type stripping. `npm run check` enforces this.
+
+## Durable-run rules (T3 replays a body after a restart)
+
+- Everything that touches the outside world or changes over time runs inside `T3.step`: git, the test command, `gh`, `Date.now()`, the store, GitHub issues, starting runs. The body itself must be deterministic given step results.
+- Step and agent names are unique within a run and derived from data (`referee-${id}`), never from counters that could differ on replay.
+- Step results must be plain JSON (use `plain()`); no `undefined` inside.
+- Changing the order or names of steps in a body changes what a replay expects. Register the new body under a higher `version`, keep the old version until its runs have ended, then remove it.
+- Don't wrap `T3.within` pools inside `Effect.all`: pool place names are claimed at run time. Use the workflow's `concurrency` or `Effect.all`'s own limit.
+
+## Safety rules
+
+- Agents never push, open issues or open pull requests. The workflow (the controller) verifies each commit with `verifyFix` and pushes it itself, only as a fast-forward. No force-push, no history rewrite, no merges, no edits under `.github/`.
+- Proof before publication: a finding becomes an issue only after the referee saw its test fail cleanly on the branch and a skeptic from another model family confirmed it.
+- Only the owner's decisions become lessons. A model's observation is never a rule. Silence is not approval: a question that times out changes nothing.
+- No quotas. A round with no findings is a valid outcome.
+- Diversity comes from rotating lenses and shared coverage, not permanent roles.
+- Keep dedupe bookkeeping private. Issue bodies mention only what is materially relevant.
+- Commands run with argument lists through `io.exec`, never a shell string. Never print or store credentials; `git` and `gh` use the owner's existing logins.
+
+## Tests
+
+- `npm test` runs the real workflow bodies against the fake T3 in `tests/fake-t3.ts`, with real git and the fixture repository in `tests/fixture.ts`. Agents are scripted fakes.
+- `npm run check` type-checks everything.
+- Fakes prove the orchestration, not model quality, live GitHub behavior or T3 itself. Say so when reporting. After changing the workflow, install it (`sh scripts/install.sh`) and run a dry run (README) before calling it done.
+- Keep README commands in sync with the code and the `t3` CLI.
